@@ -1,0 +1,7 @@
+case,volume_ml,analysis,HR,CO_Lmin,CO_beat_CV_pct,SV,EF_pct,MAP,LAP,QT_ms,DI_ms,DI_pace_min_ms
+"baseline (Emax 2.5, Emin 0.06, 268 ml)",268.000,"sensitivity, VVI 70 all paced",70.000,5.014,0.000,71.628,56.836,96.136,9.215,342.885,514.258,514.253
+Emax 2.0 (Simaan healthy),268.000,"sensitivity, VVI 70 all paced",70.000,4.711,0.000,67.293,51.673,90.912,9.289,344.448,512.695,512.688
+Emax 3.0,268.000,"sensitivity, VVI 70 all paced",70.000,5.243,0.000,74.896,60.809,99.989,9.175,341.695,515.448,515.444
+"Emin 0.12 (stiffer, HFpEF-like)",268.000,"sensitivity, VVI 70 all paced",70.000,4.276,0.000,61.084,54.876,87.906,13.757,342.744,514.399,514.398
+volume -10% (stressed),242.200,"sensitivity, VVI 70 all paced",70.000,4.513,0.000,64.465,56.338,86.522,8.293,342.884,514.259,514.253
+volume +10% (stressed),293.800,"sensitivity, VVI 70 all paced",70.000,5.515,0.000,78.791,57.250,105.749,10.136,342.887,514.256,514.253

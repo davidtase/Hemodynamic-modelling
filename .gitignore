@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+
+# private: kept on this computer only
+conversation_transcript.md
