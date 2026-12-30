@@ -7,7 +7,7 @@ CO is computed from the model's own aortic valve flow,
     Q_A(t) = max(P_LV - P_Ao, 0) / R_A,      CO = (1/T) * integral of Q_A dt,
 reported in L/min. Every run breathes (Breathing() defaults) unless stated. Analyses:
 
-  1. CO of the six scenarios, mean and SD over six seeds (AF beats and breaths),
+  1. CO of the eight scenarios, mean and SD over six seeds (AF beats and breaths),
      plus the CO trace (10-beat moving average) of the AF scenarios.
   2. CO against paced rate (all beats paced, fixed-rate VVI 40-160 bpm)
      and against the ARP-V delay D0 (all paced, D0 0.125-1.25 s, i.e. 160-40 bpm),
@@ -15,14 +15,15 @@ reported in L/min. Every run breathes (Breathing() defaults) unless stated. Anal
   3. HRV: CO change against the SD of the delay for four laws with the same SD
      (all paced, D0 = 607 ms, 70 bpm): RSA locked to breathing (natural phase),
      RSA in anti-phase, a free-running 0.25 Hz sinusoid (the version-1 law), and pink
-     noise alone; plus the default HRV law (RSA 40 ms + pink 30 ms) and the version-1
-     law (sinusoid 60 ms + white 15 ms). Paired by seed against the fixed delay.
+     noise alone, without and with the white floor above 0.15 Hz; plus the two HRV
+     versions (A: RSA 40 ms + pink 30 ms; B: the same plus the white floor) and the
+     version-1 law (sinusoid 60 ms + white 15 ms). Paired by seed against the fixed delay.
   4. Breathing: the same comparison (fixed delay, RSA in phase, RSA anti-phase) with
      the pleural swing scaled x0 to x2, to show where the phase effect comes from.
   5. Sensitivity of CO at 70 bpm to E_max, E_min, circulating volume and the right
      heart (RV E_es, pulmonary resistance) and the LA + pulmonary-vein compliance.
 
-Run:  python3 cardiac_output_sim.py     (numpy, scipy, matplotlib; about 25 min on 8 cores)
+Run:  python3 cardiac_output_sim.py     (numpy, scipy, matplotlib; about 30 min on 8 cores)
 Writes co_scenarios.csv, co_sweeps.csv, co_hrv.csv, co_breathing.csv,
 co_sensitivity.csv, co_results.png, and co_seeds.csv (per-seed HRV and breathing runs)
 """
@@ -32,14 +33,17 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from scipy.interpolate import CubicSpline
 
-from vvi_arp_sim import (D70, HRV, SCENARIOS, X0, AFConduction, Breathing, Pacer, Plant,
-                         simulate, stressed_volume, resp_stats)
+from vvi_arp_sim import (D70, HRV, HRV_B, SCENARIOS, X0, AFConduction, Breathing, Pacer, Plant,
+                         floor_sd, simulate, stressed_volume, resp_stats)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEEDS = (1, 2, 3, 4, 5, 6)
 SKIP = 15.0                         # s of start-up discarded
 AV_BLOCK = AFConduction(conducts=False)
 SD_PER_A = 2 * np.sqrt((1 + Breathing().depth_cv ** 2) * 3 / 8 - 1 / 4)   # SD of the RSA term / A_RSA
+FC = HRV_B["floor_fc"]              # corner of the white floor [Hz]
+FLOOR_GAIN = floor_sd(1.0, FC, 60 / 70)     # SD with the floor / SD of the 1/f noise alone
+LAWS = ("rsa_in", "rsa_anti", "free_sin", "pink", "pink_floor")
 LEVELS_MS = (0, 15, 30, 45, 60, 75)  # SD of the delay [ms] in the HRV comparison
 
 
@@ -82,9 +86,11 @@ def law_pacer(law, sd_ms):
           "rsa_anti": dict(rsa_amp=s / SD_PER_A, rsa_sign=-1.0),
           "free_sin": dict(d_amp=s * np.sqrt(2)),
           "pink": dict(pink_sd=s),
+          "pink_floor": dict(pink_sd=s / FLOOR_GAIN, floor_fc=FC),
           "hrv": HRV,
+          "hrv_b": HRV_B,
           "v1": dict(d_amp=0.06, d_sd=0.015)}[law]
-    return Pacer(mode="arp", LR=50, D0=D70, **({} if sd_ms == 0 and law not in ("hrv", "v1") else kw))
+    return Pacer(mode="arp", LR=50, D0=D70, **({} if sd_ms == 0 and law not in ("hrv", "hrv_b", "v1") else kw))
 
 # ------------------------------------------------------------------ jobs
 def job_scenario(args):
@@ -172,12 +178,11 @@ def paired(rows, base, keyf, names, coat):
 def compare(sweeps, hrv_raw, br_raw):
     """Change of CO against the fixed delay, paired by seed: HRV laws and breathing depth."""
     coat = co_at(sweeps)
-    laws = ("rsa_in", "rsa_anti", "free_sin", "pink")
     fixed = {r["seed"]: r for r in hrv_raw if r["law"] == "rsa_in" and r["x"] == 0}
     hrv = paired([r for r in hrv_raw if not (r["law"] == "rsa_in" and r["x"] == 0)] +
-                 [dict(r, law=law) for law in laws for r in fixed.values()],
+                 [dict(r, law=law) for law in LAWS for r in fixed.values()],
                  lambda r: fixed[r["seed"]], lambda r: (r["law"], r["x"]), ("law", "x"), coat)
-    hrv.sort(key=lambda r: ((*laws, "hrv", "v1").index(r["law"]), r["x"]))
+    hrv.sort(key=lambda r: ((*LAWS, "hrv", "hrv_b", "v1").index(r["law"]), r["x"]))
     bfix = {(r["gain"], r["seed"]): r for r in br_raw if r["law"] == "fixed"}
     breath = paired(br_raw, lambda r: bfix[(r["gain"], r["seed"])], lambda r: (r["gain"], r["law"]),
                     ("gain", "law"), coat)
@@ -235,24 +240,27 @@ def plot(scen_rows, rate, di, hrv, breath, trace, path):
     a = ax[1, 0]
     short = {"AF, backup VVI 40": "backup VVI 40",
              "AF + VVI 70 (fixed LRI)": "VVI 70 = ARP-V, fixed delay (identical)",
-             "AF + VVI ARP-V, HRV delay": "ARP-V, HRV delay"}
+             "AF + VVI ARP-V, HRV delay": "ARP-V, HRV version A (pink noise)",
+             "AF + VVI ARP-V, HRV delay + white floor": "ARP-V, HRV version B (white floor)"}
     for i, (name, lab) in enumerate(short.items()):
         r = next(r for r in scen_rows if r["case"] == name and "trace" in r)
         tg, co = r["trace"]
-        a.plot(tg, co, color=c[[0, 1, 3][i]], lw=1.5, label=lab)
-    a.set(xlabel="Time (s)", ylabel="CO, 10-beat moving average (L/min)", xlim=(15, 180), ylim=(3.6, 6.1))
+        a.plot(tg, co, color=c[i], lw=1.5, label=lab)
+    a.set(xlabel="Time (s)", ylabel="CO, 10-beat moving average (L/min)", xlim=(15, 180), ylim=(3.6, 6.4))
     a.legend(frameon=False, loc="upper left", fontsize=7.5, labelspacing=0.3)
     a.set_title("c  CO over time in AF (seed 1)", loc="left", fontweight="bold")
 
-    # d: CO change vs delay SD, four laws, at equal mean rate
+    # d: CO change vs delay SD, five laws, at equal mean rate; the two noises share a colour
     a = ax[1, 1]
     labs = {"rsa_in": "RSA locked to breathing", "rsa_anti": "RSA in anti-phase",
-            "free_sin": "free 0.25 Hz sinusoid (v1)", "pink": "pink noise"}
+            "free_sin": "free 0.25 Hz sinusoid (v1)", "pink": "pink noise",
+            "pink_floor": "pink noise with a white floor"}
     a.axhline(0, color=ink2, lw=0.8)
     for i, (law, lab) in enumerate(labs.items()):
         rs = [r for r in hrv if r["law"] == law]
         a.errorbar([r["x"] for r in rs], [r["dCO_adj_pct"] for r in rs], yerr=[r["dCO_adj_pct_SD"] for r in rs],
-                   fmt="-o", color=c[i], lw=1.5, ms=4, capsize=2, label=lab)
+                   fmt="--o" if law == "pink_floor" else "-o", mfc="white" if law == "pink_floor" else None,
+                   color=c[min(i, 3)], lw=1.5, ms=4, capsize=2, label=lab)
     a.set(xlabel="SD of the imposed delay (ms), all beats paced", ylabel="CO change at equal mean rate (%)",
           xticks=LEVELS_MS)
     a.legend(frameon=False, fontsize=7.5, loc="lower left")
@@ -304,8 +312,8 @@ def breathing_trace(t0=30.0, t1=50.0):
 def run_all():
     scen_jobs = [(n, s) for n in SCENARIOS for s in SEEDS]
     hrv_jobs = [("rsa_in", 0, s) for s in SEEDS] + [
-        (law, x, s) for law in ("rsa_in", "rsa_anti", "free_sin", "pink") for x in LEVELS_MS[1:] for s in SEEDS] + [
-        (law, 0, s) for law in ("hrv", "v1") for s in SEEDS]
+        (law, x, s) for law in LAWS for x in LEVELS_MS[1:] for s in SEEDS] + [
+        (law, 0, s) for law in ("hrv", "hrv_b", "v1") for s in SEEDS]
     br_jobs = [(g, law, s) for g in (0.0, 0.5, 1.0, 1.5, 2.0) for law in ("fixed", "rsa_in", "rsa_anti")
                for s in SEEDS[:4]]
     sens_jobs = [("baseline (Emax 2.5, Emin 0.06, 1214 ml)", Plant(), 1.0),

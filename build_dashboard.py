@@ -5,7 +5,7 @@ Each page is self-contained: all numbers sit in one JSON block,
 <script id="data" type="application/json"> ... </script>, which this script rewrites.
 It reads the CSV files written by vvi_arp_sim.py / cardiac_output_sim.py and runs
 the few seed-1 simulations whose beat-by-beat data and waveforms the charts need,
-plus the HRV delay generator alone (no heart) for its spectrum.
+plus the pacing law alone (no heart) for the spectra of the two HRV versions.
 
 Run:  python3 build_dashboard.py      (numpy, scipy; about 1-2 min)
 Run vvi_arp_sim.py and cardiac_output_sim.py first if you changed the model.
@@ -20,7 +20,7 @@ import numpy as np
 from scipy.signal import welch
 
 from cardiac_output_sim import co_trace
-from vvi_arp_sim import HRV, SCENARIOS, AFConduction, Breathing, Pacer, pink_noise, simulate
+from vvi_arp_sim import D70, HRV, HRV_B, SCENARIOS, AFConduction, Breathing, Pacer, rr_intervals, simulate
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HTML = [os.path.join(HERE, n) for n in ("dashboard.html", "dashboard_es.html")]
@@ -95,40 +95,47 @@ def breathing_trace(t0=30.0, t1=60.0):
                 sbp=r([d["SBP"] for d in b], 1), insp=[int(d["insp"]) for d in b])
 
 
-def hrv_signal(seed, T):
-    """The HRV delay generator alone, on a 4 Hz grid: RSA term and pink term [s]."""
-    fs = 4.0
-    tg = np.arange(0, T, 1 / fs)
-    br = Breathing().make(np.random.default_rng([seed, 2]), T)
-    b = np.array([br.b(t)[0] for t in tg])
-    rsa = -2 * HRV["rsa_amp"] * (b - 0.5)
-    tp, xp = pink_noise(np.random.default_rng([seed, 3]), T, HRV["pink_sd"])
-    return tg, rsa, np.interp(tg, tp, xp)
+# the two versions of the HRV delay, and the fixed delay (= VVI 70)
+LAW = {k: Pacer(mode="arp", LR=50, D0=D70, **kw) for k, kw in (("A", HRV), ("B", HRV_B), ("fix", {}))}
+F_PSD = np.geomspace(0.006, 0.58, 110)           # up to half the heart rate at 70 bpm (0.583 Hz)
+PSD_SEEDS = range(1, 13)
 
 
-def hrv_spectrum():
-    """Welch spectrum of the HRV delay (RSA + pink) and of its pink part, mean of 8 seeds,
-    1 h each; plus a 120-s sample trace (seed 1)."""
-    P, Pp = [], []
-    for s in range(1, 9):
-        tg, rsa, pk = hrv_signal(s, 3600.0)
-        f, p = welch(1000 * (rsa + pk), fs=4.0, nperseg=2048)
-        _, pp = welch(1000 * pk, fs=4.0, nperseg=2048)
-        P.append(p); Pp.append(pp)
-    keep = (f >= 0.002) & (f <= 1.0)
-    tg, rsa, pk = hrv_signal(1, 120.0)
-    return dict(f=r(f[keep], 5), psd=r(np.mean(P, 0)[keep], 1), psdp=r(np.mean(Pp, 0)[keep], 1),
-                t=r(tg[::2], 1), rsa=r(1000 * rsa[::2], 1), pink=r(1000 * pk[::2], 1),
-                sd=r(np.std(1000 * (rsa + pk)), 1), sdr=r(np.std(1000 * rsa), 1), sdp=r(np.std(1000 * pk), 1))
+def rr_spectrum(args):
+    """One 1-h record of RR intervals: Welch spectrum of the beat series [ms^2/Hz], with
+    f = (cycles per beat) / mean RR. No resampling to a fixed time grid, which would act
+    as a low-pass filter. Also HR, RR SD, RMSSD [ms] and the share of paced beats."""
+    law, conducts, seed = args
+    _, rr, _, _, paced = rr_intervals(LAW[law], 3600.0, seed, af=AFConduction(conducts=conducts))
+    f, p = welch(1000 * rr, fs=1 / rr.mean(), nperseg=512)
+    return np.interp(F_PSD, f, p), (60 / rr.mean(), 1000 * rr.std(),
+                                    1000 * np.sqrt(np.mean(np.diff(rr) ** 2)), 100 * paced.mean())
+
+
+def hrv_versions(ex):
+    """RR spectra of versions A and B with every beat paced, and of A, B and the fixed
+    delay in AF (mean of 12 records of 1 h); plus the delay terms over 120 s (seed 1)."""
+    cases = [("A", False), ("B", False), ("A", True), ("B", True), ("fix", True)]
+    res = list(ex.map(rr_spectrum, [(k, c, s) for k, c in cases for s in PSD_SEEDS], chunksize=4))
+    out, n = dict(f=r(F_PSD, 5)), len(PSD_SEEDS)
+    for i, (k, c) in enumerate(cases):
+        rs = res[i * n:(i + 1) * n]
+        key = ("af" if c else "av") + k
+        out[key] = r(np.mean([x[0] for x in rs], 0), 1)
+        out[key + "_stats"] = dict(zip(("HR", "SD", "RMSSD", "paced"), r(np.mean([x[1] for x in rs], 0), 2)))
+    for k in ("A", "B"):
+        t, _, rsa, x, _ = rr_intervals(LAW[k], 120.0, 1, af=AV_BLOCK)
+        out["tr" + k] = dict(t=r(t, 2), rsa=r(1000 * rsa, 1), x=r(1000 * x, 1))
+    return out
 
 
 if __name__ == "__main__":
     with ProcessPoolExecutor() as ex:
         f_beat = ex.submit(steady_beat)
         f_resp = ex.submit(breathing_trace)
-        f_psd = ex.submit(hrv_spectrum)
         runs = dict(ex.map(run_scenario, SCENARIOS))
-        beat70, resp, psd = f_beat.result(), f_resp.result(), f_psd.result()
+        psd = hrv_versions(ex)
+        beat70, resp = f_beat.result(), f_resp.result()
     sweeps = read_csv("co_sweeps.csv")
     data = dict(
         scen=read_csv("scenario_summary_arp.csv"),

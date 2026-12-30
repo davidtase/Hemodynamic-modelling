@@ -21,6 +21,9 @@ Version 2: respiration and HRV
     end-inspiration). The first term is respiratory sinus arrhythmia (RSA) locked to
     breathing: the delay is shortest at end-inspiration. x_pink is 1/f noise in
     0.003-0.4 Hz made by spectral synthesis (Timmer & Koenig 1995).
+    Two versions of the noise term: A (default) is the 1/f noise above, which stops at
+    0.4 Hz; B has the same 1/f part up to a corner f_c = 0.15 Hz and is flat (white)
+    from there to the highest frequency a beat-by-beat delay can carry, 1/(2*mean RR).
     The version-1 terms (a free-running sinusoid and white noise) are kept for
     comparison: d_amp, d_freq, d_sd.
 
@@ -258,6 +261,33 @@ def pink_noise(rng, T, sd, f_lo=0.003, f_hi=0.4, fs=4.0, beta=1.0):
     x *= sd / math.sqrt(2.0 * S.sum() / n ** 2)    # E[x^2] = 2*sum(S)/n^2 (S = 0 at f = 0, fs/2)
     return np.arange(n) / fs, x
 
+def pink_k(sd, f_lo=0.003, f_hi=0.4):
+    """Constant K [s^2] of the version-A spectrum S(f) = K/f with SD `sd` in [f_lo, f_hi]."""
+    return sd ** 2 / math.log(f_hi / f_lo)
+
+
+def floor_sd(sd, fc, rr, f_lo=0.003):
+    """SD of the version-B noise: variance K*(ln(fc/f_lo) + fN/fc - 1), with fN = 1/(2*rr)."""
+    return math.sqrt(pink_k(sd) * (math.log(fc / f_lo) + 0.5 / rr / fc - 1.0))
+
+
+def floor_noise(rng, n_beats, sd, fc, rr, f_lo=0.003):
+    """Version B: 1/f noise with a white floor, one value per beat. One-sided spectrum
+        S(f) = K/f  for f_lo <= f < fc,     S(f) = K/fc  for fc <= f <= fN = 1/(2*rr),
+    with the K of version A (`sd` is the SD of version A), so both share the 1/f part.
+    Spectral synthesis on the beat index k, sampling interval rr = nominal RR: the
+    sequence has no aliasing and needs no interpolation, because the pacemaker uses
+    exactly one value per beat. In cycles per beat the spectrum is exact; in Hz it holds
+    for the nominal RR."""
+    n = 1 << int(math.ceil(math.log2(max(n_beats, 2.0 / (f_lo * rr)))))
+    f = np.fft.rfftfreq(n, rr)
+    S = np.zeros_like(f)
+    band = f >= f_lo
+    S[band] = pink_k(sd) / np.minimum(f[band], fc)
+    X = (rng.standard_normal(f.size) + 1j * rng.standard_normal(f.size)) * np.sqrt(S * n / (4.0 * rr))
+    X[-1] = math.sqrt(2.0) * X[-1].real            # the Nyquist coefficient is real: same mean power
+    return np.fft.irfft(X, n)
+
 # ---------------------------------------------------------------- rhythm
 @dataclass
 class AFConduction:
@@ -286,6 +316,7 @@ class Pacer:
                               # (half the peak-to-trough swing), locked to the breathing signal
     rsa_sign: float = 1.0     # +1: shorter delay in inspiration (natural RSA); -1: anti-phase
     pink_sd: float = 0.0      # sigma_pink [s]: SD of the 1/f delay component
+    floor_fc: float = 0.0     # version B: corner f_c [Hz] where the 1/f noise becomes white; 0 = version A
     d_amp: float = 0.0        # version 1: free-running delay sinusoid, NOT locked to breathing [s]
     d_freq: float = 0.25      # its frequency [Hz]
     d_sd: float = 0.0         # version 1: SD of a white beat-to-beat delay component [s]
@@ -293,13 +324,25 @@ class Pacer:
 
     def delay_target(self, t_flag, b, pink, rng):
         """Delay D*_k from the flag point (end of the ARP) to the pace. b: breathing
-        signal at t_flag (1/2 on average); pink: the 1/f component at t_flag."""
+        signal at t_flag (1/2 on average); pink: the noise component of this beat."""
         return (self.D0 - 2.0 * self.rsa_sign * self.rsa_amp * (b - 0.5) + pink
                 + self.d_amp * np.sin(2 * np.pi * self.d_freq * t_flag)
                 + self.d_sd * rng.standard_normal())
 
+    def noise(self, seed, T):
+        """Noise term of the delay as a function of (t_flag, beat index k)."""
+        if self.pink_sd <= 0:
+            return lambda t, k: 0.0
+        if self.floor_fc > 0:                                             # version B, per beat
+            x = floor_noise(np.random.default_rng([seed, 4]), T * self.URL / 60.0 + 20.0,
+                            self.pink_sd, self.floor_fc, self.ARP + self.D0)
+            return lambda t, k: float(x[k])
+        tg, xp = pink_noise(np.random.default_rng([seed, 3]), T, self.pink_sd)   # version A
+        return lambda t, k: float(np.interp(t, tg, xp))
 
-HRV = dict(rsa_amp=0.04, pink_sd=0.03)   # default HRV delay: RSA 40 ms + pink 30 ms (SD ~44 ms)
+
+HRV = dict(rsa_amp=0.04, pink_sd=0.03)   # HRV version A: RSA 40 ms + pink 30 ms (SD ~44 ms)
+HRV_B = dict(HRV, floor_fc=0.15)         # HRV version B: the same plus a white floor above 0.15 Hz (SD ~48 ms)
 
 # steady state of VVI 70, all paced, no breathing (state at a beat onset). It fixes the
 # circulating volume of every run: stressed_volume(X0) = 1214 ml, chosen so that the LV
@@ -327,8 +370,7 @@ def simulate(plant=None, pacer=None, af=None, breathing=None, T=120.0, seed=0, k
     br = (breathing or Breathing()).make(np.random.default_rng([seed, 2]), T)
     rng_af = np.random.default_rng(seed)              # conducted AF intervals
     rng_d = np.random.default_rng([seed, 1])          # white delay noise (version 1)
-    if pc.pink_sd > 0:
-        tg_pink, x_pink = pink_noise(np.random.default_rng([seed, 3]), T, pc.pink_sd)
+    noise = pc.noise(seed, T)
     x = np.array(x0 if x0 is not None else X0, dtype=float)
     x[list(THORAX)] += br.pth(0.0)[0]
     t_k, rr1, rr2, kind, k = 0.0, 0.8, 0.8, "paced", 0
@@ -344,8 +386,7 @@ def simulate(plant=None, pacer=None, af=None, breathing=None, T=120.0, seed=0, k
                         max_step=2e-3, rtol=1e-6, atol=1e-6, args=(p, acts, br))
         t_flag = t_k + pc.ARP                               # end of the ARP: pacing allowed from here
         b_flag = br.b(t_flag)[0]
-        pink = float(np.interp(t_flag, tg_pink, x_pink)) if pc.pink_sd > 0 else 0.0
-        dstar = pc.delay_target(t_flag, b_flag, pink, rng_d)
+        dstar = pc.delay_target(t_flag, b_flag, noise(t_flag, k), rng_d)
         if pc.mode == "arp":
             t_pace = float(np.clip(t_flag + dstar, t_k + URI, t_k + LRI))
         else:
@@ -385,6 +426,27 @@ def simulate(plant=None, pacer=None, af=None, breathing=None, T=120.0, seed=0, k
         x = sol.sol(t_next)
         rr2, rr1, t_k, kind, k = rr1, rr, t_next, nxt, k + 1
     return beats
+
+
+def rr_intervals(pc, T, seed=0, af=None, breathing=None):
+    """Beat times alone: the timing loop of simulate() without the plant, which never feeds
+    back on the pacing (ARP-V mode). Same random streams, so it gives the same beats as
+    simulate(). Returns arrays: t_k, RR_k [s], the RSA and noise terms of the delay [s],
+    and 1 if beat k+1 is paced, 0 if it is a conducted AF beat."""
+    af = af or AFConduction()
+    br = (breathing or Breathing()).make(np.random.default_rng([seed, 2]), T)
+    rng_af, rng_d, noise = np.random.default_rng(seed), np.random.default_rng([seed, 1]), pc.noise(seed, T)
+    t, k, out = 0.0, 0, []
+    while t < T:
+        t_int, t_flag = t + af.draw(rng_af), t + pc.ARP
+        b, x = br.b(t_flag)[0], noise(t_flag, k)
+        dstar = pc.delay_target(t_flag, b, x, rng_d)
+        t_next = float(np.clip(t_flag + dstar, t + 60.0 / pc.URL, t + 60.0 / pc.LR))
+        paced = not t + pc.VRP < t_int < t_next
+        t_next = t_next if paced else t_int
+        out.append((t, t_next - t, -2.0 * pc.rsa_sign * pc.rsa_amp * (b - 0.5), x, paced))
+        t, k = t_next, k + 1
+    return tuple(np.array(out, dtype=float).T)
 
 
 def resp_stats(b):
@@ -434,10 +496,13 @@ SCENARIOS = {
     "AF + VVI 70 (fixed LRI)":        dict(pacer=Pacer(mode="fixed", LR=70)),
     "AF + VVI ARP-V, fixed delay":    dict(pacer=Pacer(mode="arp", LR=50, D0=D70)),
     "AF + VVI ARP-V, HRV delay":      dict(pacer=Pacer(mode="arp", LR=50, D0=D70, **HRV)),
+    "AF + VVI ARP-V, HRV delay + white floor": dict(pacer=Pacer(mode="arp", LR=50, D0=D70, **HRV_B)),
     "AV block + VVI 70 (fixed LRI)":  dict(pacer=Pacer(mode="fixed", LR=70),
                                            af=AFConduction(conducts=False)),
     "AV block + VVI ARP-V, HRV delay": dict(pacer=Pacer(mode="arp", LR=50, D0=D70, **HRV),
                                             af=AFConduction(conducts=False)),
+    "AV block + VVI ARP-V, HRV delay + white floor": dict(pacer=Pacer(mode="arp", LR=50, D0=D70, **HRV_B),
+                                                          af=AFConduction(conducts=False)),
 }
 
 
@@ -457,5 +522,5 @@ if __name__ == "__main__":
         for name, s in rows.items():
             w.writerow([name] + [f"{s[k]:.1f}" for k in keys])
     for name, s in rows.items():
-        print(f"{name:37s} " + "  ".join(f"{k}={v:.1f}" for k, v in s.items()))
+        print(f"{name:46s} " + "  ".join(f"{k}={v:.1f}" for k, v in s.items()))
     print("wrote", os.path.basename(path))
